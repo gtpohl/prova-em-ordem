@@ -1,96 +1,135 @@
-<!doctype html>
-<html lang="pt-BR">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Distribua os alunos de uma planilha Excel entre as salas de aplicação e imprima as listas de presença.">
-  <title>Prova em Ordem</title>
-  <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="style.css">
-  <script src="excel.js" defer></script>
-  <script src="seating.js" defer></script>
-  <script src="vendor/pdfmake.min.js" defer></script>
-  <script src="vendor/vfs_fonts.js" defer></script>
-  <script src="report.js" defer></script>
-  <script src="app.js" defer></script>
-</head>
-<body>
-  <header class="top"><div class="shell top-inner"><a class="brand" href="./"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>Prova em Ordem</a><span class="local">Dados neste navegador</span></div></header>
-  <main class="shell">
-    <section class="intro">
-      <div><h1>Organize todas as<br><em>salas de prova.</em></h1><p>Escolha as salas e as turmas. Um único sorteio distribui os alunos e gera as listas de presença.</p></div>
-      <div class="intro-capacity"><strong>7 salas</strong><span>35 lugares por sala</span></div>
-    </section>
+"use strict";
 
-    <section class="panel import-panel" aria-labelledby="import-title">
-      <div><h2 id="import-title">Planilha de alunos</h2><p id="file-summary">Importe um Excel .xlsx com uma aba por turma e uma coluna Nome.</p><p id="skipped" class="muted" hidden></p></div>
-      <div class="actions">
-        <button type="button" id="choose-file" class="button secondary">Importar Excel</button>
-        <button type="button" id="demo" class="link-button">Testar com dados fictícios</button>
-        <input type="file" id="file" accept=".xlsx" hidden>
-      </div>
-    </section>
+const Excel = (() => {
+  const decoder = new TextDecoder();
+  const normalize = value => String(value ?? "").trim().normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+  const localElements = (root, tag) => Array.from(root.getElementsByTagNameNS("*", tag));
+  const xlsxError = () => new Error("Não foi possível ler este arquivo. Use uma planilha Excel .xlsx sem senha.");
 
-    <div class="setup">
-      <fieldset class="panel choices">
-        <legend>Salas de aplicação</legend>
-        <div class="chooser-head"><p>Cada sala tem 35 lugares.</p><div class="links"><button type="button" class="link-button" id="all-rooms">Todas</button><button type="button" class="link-button" id="none-rooms">Limpar seleção</button></div></div>
-        <div id="room-options" class="options room-options"></div>
-      </fieldset>
-      <fieldset class="panel choices">
-        <legend>Turmas que farão a prova</legend>
-        <div class="chooser-head"><p>Selecione as abas da planilha.</p><div class="links"><button type="button" class="link-button" id="all-classes">Todas</button><button type="button" class="link-button" id="none-classes">Limpar seleção</button></div></div>
-        <p id="classes-empty" class="empty">Importe a planilha para escolher as turmas.</p>
-        <div id="class-options" class="options class-options"></div>
-      </fieldset>
-    </div>
+  function unzip(buffer) {
+    const view = new DataView(buffer);
+    let end = view.byteLength - 22;
+    const limit = Math.max(0, end - 65535);
+    while (end >= limit) {
+      if (view.getUint32(end, true) === 0x06054b50 && end + 22 + view.getUint16(end + 20, true) === view.byteLength) break;
+      end--;
+    }
+    if (end < limit) throw xlsxError();
+    const entries = new Map();
+    const count = view.getUint16(end + 10, true);
+    let offset = view.getUint32(end + 16, true);
+    let expandedSize = 0;
+    for (let index = 0; index < count; index++) {
+      if (view.getUint32(offset, true) !== 0x02014b50) throw xlsxError();
+      const method = view.getUint16(offset + 10, true);
+      const bytes = view.getUint32(offset + 20, true);
+      const expanded = view.getUint32(offset + 24, true);
+      const length = view.getUint16(offset + 28, true);
+      const local = view.getUint32(offset + 42, true);
+      const name = decoder.decode(new Uint8Array(buffer, offset + 46, length));
+      entries.set(name, {method, bytes, expanded, local});
+      offset += 46 + length + view.getUint16(offset + 30, true) + view.getUint16(offset + 32, true);
+    }
+    return async name => {
+      const entry = entries.get(name);
+      if (!entry) return null;
+      const {method, bytes, expanded, local} = entry;
+      expandedSize += expanded;
+      if (expandedSize > 75 * 1024 * 1024) throw new Error("A planilha é grande demais. Divida-a em arquivos menores.");
+      if (view.getUint32(local, true) !== 0x04034b50) throw xlsxError();
+      const start = local + 30 + view.getUint16(local + 26, true) + view.getUint16(local + 28, true);
+      const raw = new Uint8Array(buffer, start, bytes);
+      if (method === 0) return decoder.decode(raw);
+      if (method !== 8) throw xlsxError();
+      return new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).text();
+    };
+  }
 
-    <section class="action-bar" aria-label="Capacidade e sorteio">
-      <div aria-live="polite" aria-atomic="true"><strong id="capacity-summary"></strong><p id="capacity-detail"></p></div>
-      <button type="button" id="draw" class="button primary">Sortear e montar salas</button>
-    </section>
-    <section class="panel import-panel" aria-label="Salvar e restaurar">
-      <div class="actions">
-        <button type="button" id="save-all" class="button primary">Salvar tudo</button>
-        <button type="button" id="save-backup" class="button secondary">Salvar backup</button>
-        <button type="button" id="restore-backup" class="button secondary">Restaurar backup</button>
-        <input type="file" id="backup-file" accept=".json,application/json" hidden>
-      </div>
-    </section>
-    <p id="notice" role="status" hidden></p>
+  async function xml(read, path) {
+    const content = await read(path);
+    if (content === null) return null;
+    const doc = new DOMParser().parseFromString(content, "application/xml");
+    if (localElements(doc, "parsererror").length) throw xlsxError();
+    return doc;
+  }
 
-    <section class="panel results" id="results" hidden aria-labelledby="results-title">
-      <div class="results-head">
-        <div><h2 id="results-title" tabindex="-1">Listas de presença</h2><p id="results-summary"></p></div>
-        <button type="button" id="print-all" class="button primary">Imprimir todas</button>
-      </div>
-      <div class="attendance-fields">
-        <label class="attendance-field" for="assessment-name">
-          Nome da avaliação
-          <input id="assessment-name" type="text" maxlength="100" placeholder="Ex.: Avaliação de Matemática">
-        </label>
-        <label class="attendance-field" for="assessment-date">
-          Data da avaliação
-          <input id="assessment-date" type="date">
-        </label>
-      </div>
-      <p id="previous-result" class="empty" hidden>As escolhas atuais são diferentes do sorteio salvo abaixo.</p>
-      <div id="room-results"></div>
-    </section>
-    <section class="panel results" id="maps" hidden aria-labelledby="maps-title">
-      <div class="results-head">
-        <div><h2 id="maps-title">Mapas de sala</h2><p>Alunos da mesma série ficam separados nas carteiras imediatamente vizinhas, na horizontal e na vertical.</p></div>
-        <button type="button" id="print-all-maps" class="button secondary">Imprimir todos os mapas</button>
-      </div>
-      <div class="map-controls">
-        <label>Sala<select id="map-room"></select></label>
-        <label>Colunas desta sala<select id="map-columns"><option value="4">4</option><option value="5">5</option><option value="6">6</option></select></label>
-        <button type="button" id="print-map" class="button primary">Imprimir este mapa</button>
-      </div>
-      <p id="map-notice" class="empty" role="status" hidden></p>
-      <div id="map-preview"></div>
-    </section>
-  </main>
-  <div id="printout" aria-hidden="true"></div>
-</body>
-</html>
+  function cellIndex(cell, fallback) {
+    const letters = cell.getAttribute("r")?.match(/^[A-Z]+/i)?.[0];
+    if (!letters) return fallback;
+    return Array.from(letters.toUpperCase()).reduce((index, letter) => index * 26 + letter.charCodeAt(0) - 64, 0) - 1;
+  }
+
+  function cellText(cell, shared) {
+    const type = cell.getAttribute("t");
+    if (type === "inlineStr") return localElements(cell, "t").map(t => t.textContent).join("");
+    const value = localElements(cell, "v")[0]?.textContent ?? "";
+    return type === "s" && value !== "" ? shared[Number(value)] ?? "" : value;
+  }
+
+  function worksheet(doc, shared, name) {
+    const items = [];
+    let nameIndex = -1;
+    let callIndex = -1;
+    let idIndex = -1;
+    let classIndex = -1;
+    let itineraryIndex = -1;
+    const isItinerarySheet = /^itinerarios?$/.test(normalize(name));
+    for (const row of localElements(doc, "row")) {
+      const values = [];
+      for (const [index, cell] of localElements(row, "c").entries()) {
+        values[cellIndex(cell, index)] = cellText(cell, shared).trim();
+      }
+      const headers = values.map(normalize);
+      const found = headers.findIndex(value => /^(nome( completo)?( d[oa] (alun[oa]|estudante))?|alun[oa]|estudante)$/.test(value));
+      if (found !== -1) {
+        nameIndex = found;
+        callIndex = headers.findIndex(value => /^(?:n(?:[º°o.]|umero)?(?:[ .º°o]+)?(?:da chamada|de chamada|chamada)?|chamada)$/.test(value));
+        idIndex = headers.findIndex(value => ["matricula", "ra", "registro", "id", "codigo"].includes(value));
+        if (isItinerarySheet) {
+          classIndex = headers.indexOf("turma");
+          itineraryIndex = headers.findIndex(value => /^(tipo de )?itinerario(s| formativo)?$/.test(value));
+        }
+        continue;
+      }
+      if (nameIndex === -1) continue;
+      const fullName = values[nameIndex];
+      if (!fullName || /^(total|total de alunos|assinatura)(\s|:|$)/.test(normalize(fullName))) continue;
+      const enrollment = values[idIndex] ?? "";
+      const rawCallNumber = values[callIndex] ?? "";
+      const callNumber = /^\d+$/.test(rawCallNumber) ? Number(rawCallNumber) : 0;
+      const student = {name: fullName, enrollment, origin: name, callNumber: Number.isSafeInteger(callNumber) && callNumber > 0 ? callNumber : null};
+      if (itineraryIndex !== -1) {
+        student.itinerary = values[itineraryIndex] ?? "";
+        student.className = values[classIndex] || name;
+      }
+      items.push(student);
+    }
+    return items;
+  }
+
+  async function read(buffer) {
+    const open = unzip(buffer);
+    const workbook = await xml(open, "xl/workbook.xml");
+    const relationships = await xml(open, "xl/_rels/workbook.xml.rels");
+    if (!workbook || !relationships) throw xlsxError();
+    const targets = new Map(localElements(relationships, "Relationship").filter(rel => rel.getAttribute("TargetMode") !== "External").map(rel => [
+      rel.getAttribute("Id"), new URL(rel.getAttribute("Target"), "https://xlsx.invalid/xl/workbook.xml").pathname.slice(1)
+    ]));
+    const strings = await xml(open, "xl/sharedStrings.xml");
+    const shared = strings ? localElements(strings, "si").map(si => localElements(si, "t").map(t => t.textContent).join("")) : [];
+    const students = [];
+    const skipped = [];
+    for (const sheet of localElements(workbook, "sheet")) {
+      const id = Array.from(sheet.attributes).find(attr => attr.localName === "id")?.value;
+      const name = sheet.getAttribute("name");
+      const doc = targets.has(id) ? await xml(open, targets.get(id)) : null;
+      const roster = doc ? worksheet(doc, shared, name) : [];
+      if (roster.length) students.push(...roster);
+      else skipped.push(name);
+    }
+    if (!students.length) throw new Error("Nenhum aluno encontrado. Confira se as abas têm uma coluna NOME com os alunos abaixo.");
+    return {students, skipped};
+  }
+
+  return {read, normalize};
+})();
