@@ -1,147 +1,90 @@
 "use strict";
 
-const RoomReport = (() => {
-  const ink = "#142c28";
-  const green = "#185644";
-  const muted = "#50635d";
-  const line = "#a8bcae";
-  const colors = {1: "#d5efdc", 2: "#f9e9a4", 3: "#ffffff"};
-  const heading = (text, pageBreak) => ({text, style: "heading", pageBreak});
-  const small = text => ({text, color: muted, margin: [0, 0, 0, 7]});
-  const rule = {
-    hLineWidth: () => 0.5, vLineWidth: () => 0.5,
-    hLineColor: () => line, vLineColor: () => line
-  };
-
-  function attendance(page) {
-    const body = [];
-    for (const row of page.querySelectorAll("tr")) {
-      const cells = [];
-      for (const cell of row.cells) {
-        const entry = {text: cell.textContent, bold: cell.tagName === "TH"};
-        if (cell.classList.contains("number-col") || cell.classList.contains("origin-col") || cell.classList.contains("itinerary-col")) entry.alignment = "center";
-        if (cell.tagName === "TH") entry.fillColor = "#eaf3ea";
-        if (cell.colSpan > 1) entry.colSpan = cell.colSpan;
-        cells.push(entry);
-        for (let index = 1; index < cell.colSpan; index++) cells.push({});
-      }
-      body.push(cells);
-    }
-
-    const widths = page.querySelector(".itinerary-col") ? [28, 62, "*", 68, 108] : [28, 70, "*", 114];
-    return [
-      heading(page.querySelector("h1").textContent, "before"),
-      small([...page.querySelectorAll(".attendance-metadata span")].map(el => el.textContent).join("   ·   ")),
-      {text: page.querySelector("p:last-of-type").textContent, bold: true, margin: [0, 0, 0, 8]},
-      {
-        fontSize: 8.5,
-        table: {headerRows: 1, dontBreakRows: true, widths, heights: 12, body},
-        layout: {...rule, paddingTop: () => 1.25, paddingBottom: () => 1.25}
-      }
-    ];
+const Seating = (() => {
+  function seriesFor(origin) {
+    const name = origin.trim().toLocaleLowerCase("pt-BR").replace(/^turma\s*/, "");
+    // Accept names such as M-1M1, 1º A, 2EM and EM3A.
+    const match = name.match(/^(?:(?:em|ef|m|f)\s*[-_.]?\s*)?(1[0-2]|[1-9])(?=[a-z\sº°ª._-]|$)/);
+    return match ? Number(match[1]) : null;
   }
 
-  function map(page, columns) {
-    const contents = [heading(page.querySelector("h1").textContent, "before")];
-    const seats = [...page.querySelectorAll(".seat-grid .seat")];
-    if (!seats.length) {
-      contents.push(small(page.querySelector("p").textContent));
-      return contents;
-    }
+  function studentSeries(student) {
+    return seriesFor(student.className || student.origin);
+  }
 
-    contents.push(small(page.querySelector(".muted").textContent));
-    const legend = [...page.querySelectorAll(".map-legend li")].map(label => ({
-      text: label.textContent,
-      color: ink,
-      background: colors[label.dataset.series] ?? "#ffffff",
-      margin: [0, 0, 0, 2]
+  function shuffle(values, random) {
+    const output = values.slice();
+    for (let index = output.length - 1; index > 0; index--) {
+      const other = Math.floor(random() * (index + 1));
+      [output[index], output[other]] = [output[other], output[index]];
+    }
+    return output;
+  }
+
+  function seededRandom(text) {
+    let seed = 2166136261;
+    for (const char of text) seed = Math.imul(seed ^ char.charCodeAt(0), 16777619);
+    return () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed / 4294967296;
+    };
+  }
+
+  function placeSeries(groups, cols, count, random) {
+    const points = Array.from({length: count}, (_, index) => [Math.floor(index / cols), index % cols]);
+    const limit = Math.ceil(count / 2);
+    if (groups.some(group => group.length > limit)) return null;
+
+    const related = points.map(([row, col], index) => points.slice(0, index).flatMap(([r, c], other) => {
+      const distance = Math.abs(row - r) + Math.abs(col - c);
+      return distance === 1 ? [other] : [];
     }));
-    contents.push({columns: legend, columnGap: 6, fontSize: 7.5, margin: [0, 0, 0, 8]});
-    for (const note of page.querySelectorAll(".map-note, .map-removal-note")) contents.push(small(note.textContent));
-    contents.push({text: page.querySelector(".board").textContent, bold: true, color: green, alignment: "center", margin: [0, 3, 0, 8]});
+    const seats = new Array(count);
+    const vacancies = count - groups.reduce((sum, group) => sum + group.length, 0);
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const remaining = [...groups.map(group => group.length), vacancies];
+      const vacancyIndex = groups.length;
+      const priority = shuffle(remaining.map((_, index) => index), random);
+      let budget = 12000;
 
-    const removed = page.querySelector(".map-removed-column");
-    const gap = {4: 15, 5: 9, 6: 4}[columns];
-    const widths = [];
-    for (let column = 0; column < columns; column++) {
-      if (column) widths.push(gap);
-      widths.push("*");
-    }
-    if (removed) widths.push(9, 58);
+      function fill(index) {
+        if (index === count) return true;
+        if (--budget < 0) return false;
+        const candidates = priority.filter(group => remaining[group] &&
+          (group === vacancyIndex || related[index].every(other => seats[other] !== group)));
+        candidates.sort((a, b) => remaining[b] - remaining[a]);
+        for (const group of candidates) {
+          seats[index] = group;
+          remaining[group]--;
+          if (fill(index + 1)) return true;
+          remaining[group]++;
+          if (budget < 0) break;
+        }
+        return false;
+      }
 
-    const rowCount = Math.ceil(seats.length / columns);
-    const body = [];
-    for (let row = 0; row < rowCount; row++) {
-      const cells = [];
-      for (let column = 0; column < columns; column++) {
-        if (column) cells.push("");
-        const seat = seats[row * columns + column];
-        const name = seat?.querySelector(".seat-name");
-        const itinerary = seat?.querySelector(".seat-itinerary");
-        cells.push(seat ? {
-          stack: [
-            {text: name?.textContent ?? seat.textContent},
-            ...(itinerary ? [{text: itinerary.textContent, bold: false, fontSize: 7.5, margin: [0, 1, 0, 0]}] : [])
-          ],
-          fontSize: seat.querySelector(".compact") ? 7.5 : 8.5,
-          bold: true,
-          alignment: "center",
-          margin: itinerary ? [4, 5, 4, 5] : [4, 8, 4, 8],
-          fillColor: colors[seat.dataset.series] ?? "#ffffff",
-          border: [true, true, true, true]
-        } : "");
+      if (fill(0)) {
+        const students = groups.map(group => shuffle(group, random));
+        return seats.map(group => group === vacancyIndex ? null : students[group].pop());
       }
-      if (removed) {
-        cells.push("", row === 0 ? {
-          text: removed.textContent,
-          alignment: "center",
-          bold: true,
-          fontSize: 7.5,
-          color: "#234257",
-          fillColor: "#edf3f7",
-          border: [true, true, true, true],
-          margin: [2, 8, 2, 0],
-          rowSpan: rowCount
-        } : "");
-      }
-      body.push(cells);
     }
-    contents.push({
-      table: {widths, heights: 36, dontBreakRows: true, body},
-      layout: {...rule, defaultBorder: false, paddingLeft: () => 0, paddingRight: () => 0}
-    });
-    return contents;
+    return null;
   }
 
-  function create({result, assessment, date, attendancePages, maps}) {
-    const total = result.rooms.reduce((sum, room) => sum + room.students.length, 0);
-    const rooms = result.rooms.map(room => [`Sala ${room.number}`, String(room.students.length)]);
-    return pdfMake.createPdf({
-      pageSize: "A4",
-      pageMargins: [34, 34, 34, 38],
-      info: {title: "Prova em Ordem · Sorteio, listas e mapas", author: "Prova em Ordem"},
-      defaultStyle: {fontSize: 10, color: ink},
-      styles: {heading: {bold: true, fontSize: 18, color: green, margin: [0, 0, 0, 12]}},
-      footer: (current, count) => ({text: `${current} / ${count}`, alignment: "right", fontSize: 8, color: muted, margin: [34, 5, 34, 0]}),
-      content: [
-        heading("Resultado do sorteio"),
-        small(assessment ? `Avaliação: ${assessment}` : "Avaliação _________________________________"),
-        small(`Data: ${date}`),
-        small(`Planilha: ${result.filename}`),
-        small(`Turmas: ${result.classes.join(", ")}`),
-        {text: `${total} alunos distribuídos em ${rooms.length} sala(s)`, bold: true, margin: [0, 4, 0, 10]},
-        {
-          table: {headerRows: 1, widths: [200, 120], body: [[
-            {text: "Sala", bold: true, fillColor: "#eaf3ea"},
-            {text: "Alunos alocados", bold: true, fillColor: "#eaf3ea"}
-          ], ...rooms]},
-          layout: rule
-        },
-        ...attendancePages.flatMap(attendance),
-        ...maps.flatMap(({page, columns}) => map(page, columns))
-      ]
-    });
+  function arrangement(room, cols) {
+    if (!room.students.length) return [];
+    const grouped = new Map();
+    for (const student of room.students) {
+      const series = studentSeries(student);
+      if (!grouped.has(series)) grouped.set(series, []);
+      grouped.get(series).push(student);
+    }
+    const groups = [...grouped.values()];
+    // Preserve the seating order of maps previously generated in neighbor mode.
+    const random = seededRandom(JSON.stringify([room.number, cols, "neighbors", room.students]));
+    return placeSeries(groups, cols, room.students.length, random) ??
+      placeSeries(groups, cols, room.students.length + 1, random);
   }
 
-  return {create};
+  return {arrangement, seriesFor, studentSeries};
 })();
